@@ -185,6 +185,16 @@ def _tool_schema(task: str) -> dict[str, Any]:
             "keywords": {"type": "string", "description": "Comma-separated wake words"},
             "threshold": {"type": "number", "minimum": 0.0, "maximum": 1.0},
         }
+    elif normalized == "s2tt":
+        required = ["audio_path"]
+        properties = {
+            "audio_path": {"type": "string"},
+            "source_lang": {"type": "string"},
+            "target_lang": {"type": "string"},
+            "source_language": {"type": "string"},
+            "target_language": {"type": "string"},
+            "language": {"type": "string"},
+        }
     else:
         required = ["audio_path"]
         properties = {"audio_path": {"type": "string"}}

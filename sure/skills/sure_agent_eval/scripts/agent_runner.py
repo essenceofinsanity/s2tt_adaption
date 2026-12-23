@@ -85,6 +85,31 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _stage_allowed_tool_args(stage: dict[str, Any]) -> set[str]:
+    config_path_raw = stage.get("config_path")
+    if not config_path_raw:
+        return set()
+    config_path = Path(str(config_path_raw))
+    if not config_path.is_file():
+        return set()
+    try:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return set()
+    if not isinstance(config, dict):
+        return set()
+    tool_name = str((stage.get("tool_names") or [""])[0])
+    for tool in config.get("tools") or []:
+        if not isinstance(tool, dict):
+            continue
+        if tool_name and str(tool.get("name") or "") != tool_name:
+            continue
+        schema = tool.get("input_schema") if isinstance(tool.get("input_schema"), dict) else {}
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        return {str(key) for key in props}
+    return set()
+
+
 def _tsv_safe(text: str) -> str:
     return " ".join(str(text).split())
 
@@ -459,6 +484,18 @@ def run_agent(
                                         output_path = product_dir / "enhanced" / str(stage["id"]) / dataset_id / f"{_safe_key(key)}.wav"
                                         output_path.parent.mkdir(parents=True, exist_ok=True)
                                         arguments["output_path"] = str(output_path)
+                                    else:
+                                        allowed_args = _stage_allowed_tool_args(stage)
+                                        src_lang = str(dataset.get("language") or "").strip()
+                                        tgt_lang = str(dataset.get("translation_language") or "").strip()
+                                        if src_lang and src_lang.lower() != "auto":
+                                            for key_name in ("language", "source_lang", "source_language"):
+                                                if key_name in allowed_args:
+                                                    arguments[key_name] = src_lang
+                                        if str(stage.get("task") or "").upper() == "S2TT" and tgt_lang:
+                                            for key_name in ("target_lang", "target_language"):
+                                                if key_name in allowed_args:
+                                                    arguments[key_name] = tgt_lang
                                     answer = mcp_callers[stage["id"]](arguments)
                                     if _stage_output_modality(stage) == "audio":
                                         resolved = extract_audio_path(

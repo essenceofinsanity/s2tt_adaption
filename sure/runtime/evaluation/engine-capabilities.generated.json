@@ -1447,6 +1447,7 @@
       "evaluation_bridge": "text_pair",
       "fixture_root": "fixtures/tasks/s2tt/kimi_audio_s2tt_smoke/covost2-en2zh",
       "io_contract": {
+        "allow_empty_prediction": true,
         "input_type": "audio_path",
         "primary_field": "translation"
       },

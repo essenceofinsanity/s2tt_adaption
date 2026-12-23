@@ -73,7 +73,11 @@
 			"fixture_root": "fixtures/tasks/s2tt/kimi_audio_s2tt_smoke/covost2-en2zh",
 			"evaluation_bridge": "text_pair",
 			"tool_name": "translate_audio",
-			"io_contract": { "input_type": "audio_path", "primary_field": "translation" }
+			"io_contract": {
+				"input_type": "audio_path",
+				"primary_field": "translation",
+				"allow_empty_prediction": true
+			}
 		},
 		"sa_asr": {
 			"engine_task": "sa_asr",

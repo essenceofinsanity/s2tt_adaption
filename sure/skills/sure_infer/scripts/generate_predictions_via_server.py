@@ -465,6 +465,21 @@ def _build_tool_arguments(
             arguments.update(tool_args)
         return arguments
 
+    if task_name == "S2TT":
+        arguments = {argument_name: str(audio_path)}
+        source_lang = str(sample.get("source_language") or sample.get("language") or language or "").strip()
+        target_lang = str(sample.get("target_language") or sample.get("translation_language") or "").strip()
+        if source_lang:
+            arguments["source_lang"] = source_lang
+            arguments["source_language"] = source_lang
+            arguments["language"] = source_lang
+        if target_lang:
+            arguments["target_lang"] = target_lang
+            arguments["target_language"] = target_lang
+        if tool_args:
+            arguments.update(tool_args)
+        return arguments
+
     arguments: dict[str, Any] = {argument_name: str(audio_path)}
     if language:
         arguments["language"] = language

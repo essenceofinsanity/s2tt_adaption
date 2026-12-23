@@ -343,6 +343,13 @@ def import_predictions(args: argparse.Namespace) -> dict[str, Any]:
         jsonl_path, samples = _dataset_samples(manager, dataset)
         task = str(item.get("task") or (samples[0].get("task") if samples else ""))
         language = str(item.get("language") or (samples[0].get("language") if samples else ""))
+        target_language = str(
+            item.get("target_language")
+            or item.get("translation_language")
+            or (samples[0].get("target_language") if samples else "")
+            or (samples[0].get("translation_language") if samples else "")
+            or ""
+        )
         dest_txt = pred_dir / f"{dataset}.txt"
         dest_jsonl = pred_dir / f"{dataset}.jsonl"
         filtered = max_samples > 0 or source_jsonl is None or not source_jsonl.is_file()
@@ -363,27 +370,28 @@ def import_predictions(args: argparse.Namespace) -> dict[str, Any]:
             copy_mode_actual = _copy_or_link(source_txt, dest_txt, args.copy_mode)
             _copy_or_link(source_jsonl, dest_jsonl, args.copy_mode)
             imported_samples = _count_lines(dest_txt)
-        imported.append(
-            {
-                "dataset": dataset,
-                "task": task,
-                "language": language,
-                "dataset_jsonl_path": str(jsonl_path),
-                "source_txt": str(source_txt),
-                "source_jsonl": str(source_jsonl) if source_jsonl else "",
-                "dest_txt": str(dest_txt),
-                "dest_jsonl": str(dest_jsonl),
-                "copy_mode": copy_mode_actual,
-                "filtered": filtered,
-                "max_samples": max_samples if max_samples > 0 else None,
-                "dataset_total_samples": len(samples),
-                "imported_samples": imported_samples,
-                "source_txt_sha256": _sha256(source_txt),
-                "dest_txt_sha256": _sha256(dest_txt),
-                "source_jsonl_sha256": _sha256(source_jsonl) if source_jsonl and source_jsonl.is_file() else None,
-                "dest_jsonl_sha256": _sha256(dest_jsonl),
-            }
-        )
+        imported_entry: dict[str, Any] = {
+            "dataset": dataset,
+            "task": task,
+            "language": language,
+            "dataset_jsonl_path": str(jsonl_path),
+            "source_txt": str(source_txt),
+            "source_jsonl": str(source_jsonl) if source_jsonl else "",
+            "dest_txt": str(dest_txt),
+            "dest_jsonl": str(dest_jsonl),
+            "copy_mode": copy_mode_actual,
+            "filtered": filtered,
+            "max_samples": max_samples if max_samples > 0 else None,
+            "dataset_total_samples": len(samples),
+            "imported_samples": imported_samples,
+            "source_txt_sha256": _sha256(source_txt),
+            "dest_txt_sha256": _sha256(dest_txt),
+            "source_jsonl_sha256": _sha256(source_jsonl) if source_jsonl and source_jsonl.is_file() else None,
+            "dest_jsonl_sha256": _sha256(dest_jsonl),
+        }
+        if target_language:
+            imported_entry["target_language"] = target_language
+        imported.append(imported_entry)
 
     prediction_manifest_path, conversion_manifest_path = _write_standard_prediction_manifests(
         run_dir=run_dir,

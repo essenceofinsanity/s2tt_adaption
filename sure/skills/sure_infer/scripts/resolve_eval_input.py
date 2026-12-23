@@ -728,6 +728,13 @@ def _dataset_details(
         version_id = info.get("version_id") or sample_meta.get("version_id")
         dataset_task = _normalize_task(info.get("task") or first_sample.get("task") or "")
         language = str(info.get("language") or first_sample.get("language") or "").lower()
+        target_language = str(
+            info.get("target_language")
+            or info.get("translation_language")
+            or first_sample.get("target_language")
+            or first_sample.get("translation_language")
+            or ""
+        ).lower()
         source_supported_tasks: tuple[str, ...] = ()
         # A source path is the identity of the source pool, not of whichever
         # per-task projection happens to be cached. Re-resolve it every time so
@@ -744,7 +751,9 @@ def _dataset_details(
             source_name = ref.source_dataset_name
             version_id = ref.version_id
             dataset_task = _source_projection_task(model_task, requested_metrics, ref)
-            language = (read_source_language(ref) or "auto").lower()
+            source_meta = read_source_metadata(ref)
+            language = (source_meta.get("language") or read_source_language(ref) or "auto").lower()
+            target_language = (source_meta.get("translation_language") or "").lower()
             source_supported_tasks = ref.supported_tasks
             jsonl_path = manager.jsonl_dir / (
                 manager.source_projection_name(ref.dataset_id, dataset_task) + ".jsonl"
@@ -755,7 +764,8 @@ def _dataset_details(
             task = "UNKNOWN"
         if not source_entry and not info and not jsonl_path.exists():
             raise _unresolved_dataset_error(requested_name, jsonl_path)
-        metrics = requested_metrics or _default_metrics(task, language, engine_root)
+        metric_language = target_language if task == "S2TT" and target_language else language
+        metrics = requested_metrics or _default_metrics(task, metric_language, engine_root)
         detail = {
             "name": dataset_name,
             "requested_name": requested_name,
@@ -772,6 +782,9 @@ def _dataset_details(
             ),
             "display_name": dataset_name if source_entry else info.get("display_name") or dataset_name,
         }
+        if target_language:
+            detail["source_language"] = language
+            detail["target_language"] = target_language
         if source_root:
             detail["source_root"] = str(source_root)
         if source_name:
@@ -798,8 +811,16 @@ def _dataset_details(
             dataset_task = _normalize_task(info.get("task") or first_sample.get("task") or "")
             task = _effective_dataset_task(dataset_task, model_task, requested_metrics)
             language = str(info.get("language") or first_sample.get("language") or "").lower()
+            target_language = str(
+                info.get("target_language")
+                or info.get("translation_language")
+                or first_sample.get("target_language")
+                or first_sample.get("translation_language")
+                or ""
+            ).lower()
             if not info and not jsonl_path.exists():
                 raise _unresolved_dataset_error(dataset_name, jsonl_path)
+            metric_language = target_language if task == "S2TT" and target_language else language
             detail = {
                 "name": dataset_name,
                 "requested_name": dataset_name,
@@ -807,7 +828,7 @@ def _dataset_details(
                 "jsonl_exists": jsonl_path.exists(),
                 "task": task,
                 "language": language,
-                "default_metrics": requested_metrics or _default_metrics(task, language, engine_root),
+                "default_metrics": requested_metrics or _default_metrics(task, metric_language, engine_root),
                 "source": info.get("source"),
                 "num_samples": info.get("num_samples") or _count_jsonl_rows(jsonl_path),
                 "display_name": info.get("display_name") or dataset_name,

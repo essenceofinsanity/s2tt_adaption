@@ -548,6 +548,8 @@ class SourceConversionS2TTTests(unittest.TestCase):
         row = json.loads(jsonl_path.read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual(row["task"], "S2TT")
         self.assertEqual(row["language"], "zh")
+        self.assertEqual(row["source_language"], "zh")
+        self.assertEqual(row["target_language"], "en")
         self.assertEqual(row["target"], "In the process of bidding for the Winter Olympics")
         self.assertEqual(row["source"], "在此次申办冬奥会的过程中")
         manifest = json.loads(

@@ -42,45 +42,48 @@ def slugify(value: str) -> str:
     return value.strip("._-") or "model"
 
 
+TASK_ALIASES: dict[str, str] = {
+    "automatic-speech-recognition": "asr",
+    "auto-speech-recognition": "asr",
+    "speech-to-text": "asr",
+    "audio-text-to-text": "speech_understanding",
+    "audio-to-text": "asr",
+    "speech-understanding": "speech_understanding",
+    "speech understanding": "speech_understanding",
+    "speaker-attributed-asr": "sa_asr",
+    "speaker-attributed asr": "sa_asr",
+    "speaker-aware-asr": "sa_asr",
+    "speaker-aware asr": "sa_asr",
+    "speaker-attributed speech recognition": "sa_asr",
+    "transcribe-diarize": "sa_asr",
+    "transcribe diarize": "sa_asr",
+    "speech-translation": "s2tt",
+    "automatic-speech-translation": "s2tt",
+    "speech-to-text-translation": "s2tt",
+    "text-to-speech": "tts",
+    "speech-synthesis": "tts",
+    "voice-conversion": "vc",
+    "keyword-spotting": "kws",
+    "wake-word": "kws",
+    "emotion-recognition": "ser",
+    "speech-emotion-recognition": "ser",
+    "speaker-diarization": "sd",
+    "gender-recognition": "gr",
+    "audio-classification": "classification",
+    "speech-enhancement": "se",
+    "speaker-verification": "sv",
+    "target-speaker-extraction": "tse",
+    "voice-activity-detection": "vad",
+    "language-identification": "lid",
+    "spoken-language-identification": "lid",
+}
+
+
 def canonical_task(task: str) -> str:
     value = task.strip().lower().replace("_", "-")
     if value in {"", "auto", "unknown"}:
         return "auto"
-    aliases = {
-        "automatic-speech-recognition": "asr",
-        "auto-speech-recognition": "asr",
-        "speech-to-text": "asr",
-        "audio-text-to-text": "speech_understanding",
-        "audio-to-text": "asr",
-        "speech-understanding": "speech_understanding",
-        "speech understanding": "speech_understanding",
-        "speaker-attributed-asr": "sa_asr",
-        "speaker-attributed asr": "sa_asr",
-        "speaker-aware-asr": "sa_asr",
-        "speaker-aware asr": "sa_asr",
-        "speaker-attributed speech recognition": "sa_asr",
-        "transcribe-diarize": "sa_asr",
-        "transcribe diarize": "sa_asr",
-        "speech-translation": "s2tt",
-        "speech-to-text-translation": "s2tt",
-        "text-to-speech": "tts",
-        "speech-synthesis": "tts",
-        "voice-conversion": "vc",
-        "keyword-spotting": "kws",
-        "wake-word": "kws",
-        "emotion-recognition": "ser",
-        "speech-emotion-recognition": "ser",
-        "speaker-diarization": "sd",
-        "gender-recognition": "gr",
-        "audio-classification": "classification",
-        "speech-enhancement": "se",
-        "speaker-verification": "sv",
-        "target-speaker-extraction": "tse",
-        "voice-activity-detection": "vad",
-        "language-identification": "lid",
-        "spoken-language-identification": "lid",
-    }
-    mapped = aliases.get(value, value)
+    mapped = TASK_ALIASES.get(value, value)
     try:
         return normalize_task(mapped)
     except (OSError, ValueError):
@@ -332,40 +335,103 @@ def infer_task(candidate: dict[str, Any], requested_task: str) -> tuple[bool, st
 
     pipeline_tag = str(candidate.get("pipeline_tag") or "")
     pipeline_task = PIPELINE_TO_TASK.get(pipeline_tag)
+    known_tasks = set(TASK_KEYWORDS) | BROAD_PIPELINE_TASKS
+    if pipeline_task is None and canonical_task(pipeline_tag) in known_tasks:
+        pipeline_task = canonical_task(pipeline_tag)
     if pipeline_tag == "audio-to-audio" and any(
-        canonical_task(str(tag)) == "se" for tag in candidate.get("tags") or []
+        re.sub(r"[\s_]+", "-", str(tag).strip().lower()) in TASK_ALIASES
+        and canonical_task(str(tag)) == "se"
+        for tag in candidate.get("tags") or []
     ):
         ev.append(evidence(source, "pipeline_tag", pipeline_tag, "strong", url))
         ev.append(evidence(source, "tags", "speech-enhancement", "strong", url))
         ev.append(evidence(source, "task_narrowing.final_task", "se", "strong", url))
         return target in {"auto", "se"}, "se", 0.95, ev, "research_narrowing"
-    if pipeline_task in BROAD_PIPELINE_TASKS:
+    if pipeline_tag == "audio-to-audio":
+        card_haystack = _candidate_haystack(candidate)
+        card_text = "\n".join(
+            card_haystack[name] for name in ("model_id", "description", "model_card") if card_haystack.get(name)
+        )
+        has_s2tt_tag = any(
+            (
+                re.sub(r"[\s_]+", "-", str(tag).strip().lower()) in TASK_ALIASES
+                and canonical_task(str(tag)) == "s2tt"
+            )
+            or any(_keyword_matches(str(tag), kw) for kw in TASK_KEYWORDS["s2tt"])
+            for tag in candidate.get("tags") or []
+        )
+        has_s2tt_card = any(_keyword_matches(card_text, kw) for kw in TASK_KEYWORDS["s2tt"])
+        has_vc_card = any(_keyword_matches(card_text, kw) for kw in TASK_KEYWORDS["vc"])
+        if has_s2tt_tag or (has_s2tt_card and not has_vc_card):
+            ev.append(evidence(source, "pipeline_tag", pipeline_tag, "strong", url))
+            ev.append(
+                evidence(
+                    source,
+                    "tags" if has_s2tt_tag else "model_card",
+                    "speech-translation",
+                    "strong" if has_s2tt_tag else "medium",
+                    url,
+                )
+            )
+            ev.append(evidence(source, "task_narrowing.final_task", "s2tt", "strong", url))
+            return target in {"auto", "s2tt"}, "s2tt", 0.95 if has_s2tt_tag else 0.9, ev, "research_narrowing"
+    declared: dict[str, tuple[str, str, float, str]] = {}
+    if pipeline_task:
+        declared[pipeline_task] = ("pipeline_tag", pipeline_tag, 0.95, "strong")
+    for field, score, strength in (("tasks", 0.9, "strong"), ("tags", 0.72, "medium")):
+        for value in candidate.get(field) or []:
+            text = str(value)
+            normalized_key = re.sub(r"[\s_]+", "-", text.strip().lower())
+            canonical = canonical_task(normalized_key)
+            # In structured `tasks`, exact canonical task IDs are valid.
+            # In free-form hub `tags`, two-letter ISO language codes (e.g. `sv`,
+            # `sd`, `se`, `gr`) collide with SURE task codes, so only explicit
+            # descriptive task aliases match directly; everything else goes
+            # through TASK_KEYWORDS.
+            is_exact = (
+                canonical in known_tasks
+                if field == "tasks"
+                else (normalized_key in TASK_ALIASES and canonical in known_tasks)
+            )
+            matches = {canonical} if is_exact else {
+                task_name
+                for task_name, keywords in TASK_KEYWORDS.items()
+                if any(_keyword_matches(text, keyword) for keyword in keywords)
+            }
+            for task_name in matches:
+                declared.setdefault(task_name, (field, text, score, strength))
+
+    if pipeline_task in BROAD_PIPELINE_TASKS and set(declared) <= {
+        "speech_understanding", "asr", "sd", "sa_asr"
+    }:
         narrowed, score, narrowing_ev, match_source = _narrow_task_from_research(candidate, pipeline_task, target, source, url)
         if narrowed:
             return True, narrowed, score, narrowing_ev, match_source or "research_narrowing"
         if target == "auto":
             ev.extend(narrowing_ev)
             return True, pipeline_task, 0.78, ev, "pipeline_tag_with_research"
-    if target == "auto" and pipeline_task:
-        ev.append(evidence(source, "pipeline_tag", pipeline_tag, "strong", url))
-        return True, pipeline_task, 0.95, ev, "pipeline_tag"
-    if pipeline_task == target:
-        ev.append(evidence(source, "pipeline_tag", pipeline_tag, "strong", url))
-        return True, target, 0.95, ev, "pipeline_tag"
-
-    for task_value in candidate.get("tasks") or []:
-        text = str(task_value).lower()
-        canonical = canonical_task(text)
-        if target == "auto" and canonical != "auto":
-            ev.append(evidence(source, "tasks", task_value, "strong", url))
-            return True, canonical, 0.9, ev, "tasks"
-        if canonical_task(text) == target or any(
-            _keyword_matches(text, keyword) for keyword in TASK_KEYWORDS.get(target, ())
-        ):
-            ev.append(evidence(source, "tasks", task_value, "strong", url))
-            return True, target, 0.9, ev, "tasks"
+    if len(declared) > 1:
+        for broad_task in BROAD_PIPELINE_TASKS:
+            declared.pop(broad_task, None)
+    if target == "auto" and len(declared) > 1:
+        raise ValueError(
+            f"cannot infer a task for {candidate.get('model_id') or 'this candidate'}: "
+            + ", ".join(
+                f"{name} from {declared[name][0]} ({declared[name][1]})" for name in sorted(declared)
+            )
+            + "; pass --task explicitly."
+        )
+    selected = next(iter(declared)) if target == "auto" and declared else target
+    if selected in declared:
+        field, value, score, strength = declared[selected]
+        ev.append(evidence(source, field, value, strength, url))
+        return True, selected, score, ev, field
 
     haystack_fields = _candidate_haystack(candidate)
+    # Structured fields were matched above; do not reinterpret exact aliases
+    # through substring matching during the free-text fallback.
+    haystack_fields.pop("tags", None)
+    haystack_fields.pop("tasks", None)
     if target == "auto":
         # A declared tag outranks any free-text mention; competing tasks inside the
         # winning tier are reported, never guessed between.

@@ -45,6 +45,97 @@ def usable_bash() -> str | None:
 
 
 class ProviderTests(unittest.TestCase):
+    def test_translation_aliases_do_not_imply_asr(self):
+        for alias in (
+            "automatic-speech-translation",
+            "automatic_speech_translation",
+            "speech-to-text-translation",
+            "speech_to_text_translation",
+        ):
+            for field in ("tags", "tasks"):
+                with self.subTest(alias=alias, field=field):
+                    candidate = {"model_id": "example/model", field: [alias]}
+                    self.assertEqual(base_module.canonical_task(alias), "s2tt")
+                    self.assertEqual(infer_task(candidate, "auto")[1], "s2tt")
+                    self.assertTrue(infer_task(candidate, "s2tt")[0])
+                    self.assertFalse(infer_task(candidate, "asr")[0])
+
+    def test_pipeline_does_not_hide_translation_capability(self):
+        candidate = {
+            "model_id": "example/model",
+            "pipeline_tag": "automatic-speech-recognition",
+            "tags": ["automatic-speech-translation"],
+        }
+        for task, field in (("asr", "pipeline_tag"), ("s2tt", "tags")):
+            with self.subTest(task=task):
+                matched, actual, _, evidence, match_source = infer_task(candidate, task)
+                self.assertTrue(matched)
+                self.assertEqual(actual, task)
+                self.assertEqual(match_source, field)
+                self.assertEqual(evidence[0]["field"], field)
+        with self.assertRaisesRegex(ValueError, "asr.*s2tt.*--task"):
+            infer_task(candidate, "auto")
+
+    def test_declared_tasks_are_not_selected_by_order(self):
+        for tasks in (["asr", "s2tt"], ["s2tt", "asr"]):
+            with self.subTest(tasks=tasks):
+                candidate = {"model_id": "example/model", "tasks": tasks}
+                with self.assertRaisesRegex(ValueError, "--task"):
+                    infer_task(candidate, "auto")
+                self.assertEqual(infer_task(candidate, "s2tt")[1], "s2tt")
+
+    def test_unknown_declared_task_is_not_a_sure_task(self):
+        candidate = {"model_id": "example/model", "tasks": ["unrecognized-capability"]}
+        self.assertEqual(infer_task(candidate, "auto"), (False, "auto", 0.0, [], ""))
+
+    def test_iso_language_tags_do_not_trigger_two_letter_tasks(self):
+        candidate = {
+            "model_id": "nvidia/canary-1b-v2",
+            "pipeline_tag": "automatic-speech-recognition",
+            "tags": ["en", "fr", "de", "sv", "sd", "se", "gr", "automatic-speech-translation"],
+        }
+        with self.assertRaises(ValueError) as ctx:
+            infer_task(candidate, "auto")
+        message = str(ctx.exception)
+        self.assertIn("asr", message)
+        self.assertIn("s2tt", message)
+        for bogus in ("sv from tags", "sd from tags", "se from tags", "gr from tags"):
+            self.assertNotIn(bogus, message)
+
+        asr_only = {
+            "model_id": "example/multilingual-asr",
+            "pipeline_tag": "automatic-speech-recognition",
+            "tags": ["en", "sv", "sd", "se", "gr"],
+        }
+        self.assertEqual(infer_task(asr_only, "auto")[1], "asr")
+
+    def test_audio_to_audio_narrows_to_s2tt_when_evidenced(self):
+        candidate = {
+            "model_id": "kyutai/hibiki-zero-3b-pytorch-bf16",
+            "pipeline_tag": "audio-to-audio",
+            "tags": ["hibiki", "audio-to-audio", "fr", "en"],
+            "model_card_text": "# Hibiki-Zero\nSimultaneous speech-to-speech and speech-to-text translation.",
+        }
+        matched, actual, _, _, match_source = infer_task(candidate, "auto")
+        self.assertTrue(matched)
+        self.assertEqual(actual, "s2tt")
+        self.assertEqual(match_source, "research_narrowing")
+        self.assertTrue(infer_task(candidate, "s2tt")[0])
+
+    def test_explicit_translation_requires_evidence(self):
+        candidate = {"model_id": "example/model", "pipeline_tag": "automatic-speech-recognition"}
+        self.assertFalse(infer_task(candidate, "s2tt")[0])
+        self.assertEqual(infer_task(candidate, "auto")[1], "asr")
+
+    def test_broad_pipeline_does_not_hide_translation_tag(self):
+        candidate = {
+            "model_id": "example/model",
+            "pipeline_tag": "audio-text-to-text",
+            "tags": ["speech-to-text-translation"],
+        }
+        self.assertEqual(infer_task(candidate, "auto")[1], "s2tt")
+        self.assertTrue(infer_task(candidate, "s2tt")[0])
+
     def sample_readme(self) -> str:
         return """---
 library_name: sample_tts

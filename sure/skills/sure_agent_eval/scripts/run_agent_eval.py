@@ -156,7 +156,16 @@ def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
         shutil.copytree(product_dir / "predictions", scratch_pred)
 
         imported = [
-            {"dataset": str(item["dataset"]), "task": str(item["task"]), "language": str(item["language"])}
+            {
+                "dataset": str(item["dataset"]),
+                "task": str(item["task"]),
+                "language": str(item["language"]),
+                **(
+                    {"target_language": str(item["translation_language"])}
+                    if item.get("translation_language")
+                    else {}
+                ),
+            }
             for item in spec["datasets"]
         ]
         engine_root = run_eval.EVALUATION_ENGINE_ROOT

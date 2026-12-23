@@ -134,6 +134,8 @@ def _engine_default_metric_selection(
         dataset = str(item.get("dataset") or "")
         task = str(item.get("task") or "")
         language = str(item.get("language") or "")
+        if task.upper() == "S2TT":
+            language = str(item.get("target_language") or item.get("translation_language") or language)
         metrics = _split_values(default_metrics_for_task_language(engine_root, task, language))
         if not metrics:
             raise ValueError(f"no default evaluation metric for {dataset} ({task}/{language})")
@@ -994,6 +996,8 @@ def _pipeline_ids_for_metrics(
         dataset = str(item.get("dataset") or "")
         task = _effective_audio_task(str(item.get("task") or ""), task_hint)
         language = str(item.get("language") or "auto").lower()
+        if task.upper() == "S2TT":
+            language = str(item.get("target_language") or item.get("translation_language") or language).lower()
         dataset_metrics = metrics_by_dataset.get(dataset, metrics) if metrics_by_dataset is not None else metrics
         resolved: list[str] = []
         failures: list[str] = []

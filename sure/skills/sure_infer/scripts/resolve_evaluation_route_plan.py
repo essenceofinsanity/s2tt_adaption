@@ -202,6 +202,8 @@ def build_route_plan(
         dataset_name = str(dataset.get("name") or dataset.get("requested_name") or "")
         task = str(dataset.get("task") or "")
         language = str(dataset.get("language") or "")
+        if task.upper() == "S2TT":
+            language = str(dataset.get("target_language") or dataset.get("translation_language") or language)
         requested_metrics = _requested_metrics_for_dataset(dataset, resolved_input)
         capabilities: dict[str, Any] = {}
         metrics: list[str] = requested_metrics

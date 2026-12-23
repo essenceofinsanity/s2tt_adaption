@@ -617,6 +617,7 @@ class DatasetManager:
         require_audio_exists: bool = True,
         check_size: bool = True,
         collect_translation: bool = False,
+        translation_language: str = "",
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
         rows: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
@@ -724,6 +725,9 @@ class DatasetManager:
                     # so triangle metrics (xcomet_xl) can build their src file;
                     # an empty one would be scored as a source, hence the skip above.
                     row["source"] = source_text
+                    if translation_language:
+                        row["source_language"] = language
+                        row["target_language"] = translation_language
                 rows.append(row)
         return rows, skipped, source_records
 
@@ -1079,6 +1083,7 @@ class DatasetManager:
                 dataset_label=projection_name,
                 metadata_base=metadata_base,
                 collect_translation=(task == "S2TT"),
+                translation_language=translation_language if task == "S2TT" else "",
             )
             if task in {"TTS", "VC"}:
                 for row in rows:
@@ -1122,6 +1127,9 @@ class DatasetManager:
             "sample_jsonl": ref.sample_jsonl,
             "created_at": _utc_now(),
         }
+        if task == "S2TT" and translation_language:
+            source_payload["source_language"] = language
+            source_payload["target_language"] = translation_language
         self._copy_source_files(
             package_dir=package_dir,
             ds_jsonl_path=ds_jsonl_path,

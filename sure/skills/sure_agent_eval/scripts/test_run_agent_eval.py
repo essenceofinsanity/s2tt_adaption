@@ -176,9 +176,11 @@ class RunAgentEvalTests(unittest.TestCase):
     def test_success_report(self) -> None:
         self.write_execution()
         config_mock, run_mock, pipelines_mock, engine_mock = self.patch_backend()
-        with config_mock, run_mock as run, pipelines_mock, engine_mock:
+        with config_mock, run_mock as run, pipelines_mock as pipelines, engine_mock:
             report = run_agent_eval.run_agent_eval(self.make_args())
         self.assertEqual(report["status"], "success")
+        imported_arg = pipelines.call_args.kwargs["imported"]
+        self.assertEqual(imported_arg[0]["target_language"], "en")
         (eval_cmd,) = [c.args[0] for c in run.call_args_list if "evaluate_predictions" in c.args[0][1]]
         self.assertTrue(all(isinstance(arg, str) for arg in eval_cmd))
         pairs = [eval_cmd[i + 1] for i, arg in enumerate(eval_cmd) if arg == "--pipeline-id"]

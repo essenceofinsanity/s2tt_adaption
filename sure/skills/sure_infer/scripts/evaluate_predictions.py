@@ -862,6 +862,12 @@ def evaluate_prediction_file_external(
     dataset_task = str(all_samples[0].get("task", "ASR")).upper()
     task = str(task_override or dataset_task).upper()
     language = str(all_samples[0].get("language", "auto"))
+    if task == "S2TT":
+        language = str(
+            all_samples[0].get("target_language")
+            or all_samples[0].get("translation_language")
+            or language
+        )
     requested_metric = metric_override or _metric_from_sota(
         sota_manager, canonical_name, fallback_names=_source_fallback_names(jsonl_path)
     )
