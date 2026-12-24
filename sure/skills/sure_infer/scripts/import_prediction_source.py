@@ -23,6 +23,7 @@ for _parent in Path(__file__).resolve().parents:
         sys.path.insert(0, str(_parent))
         break
 
+from dataset_languages import resolve_dataset_languages
 from sure.runtime.prediction_payload import json_line
 
 
@@ -342,13 +343,10 @@ def import_predictions(args: argparse.Namespace) -> dict[str, Any]:
             raise FileNotFoundError(f"missing source prediction txt for dataset={dataset}: {source_txt}")
         jsonl_path, samples = _dataset_samples(manager, dataset)
         task = str(item.get("task") or (samples[0].get("task") if samples else ""))
-        language = str(item.get("language") or (samples[0].get("language") if samples else ""))
-        target_language = str(
-            item.get("target_language")
-            or item.get("translation_language")
-            or (samples[0].get("target_language") if samples else "")
-            or (samples[0].get("translation_language") if samples else "")
-            or ""
+        language, target_language = resolve_dataset_languages(
+            item,
+            fallback=samples[0] if samples else None,
+            context=dataset,
         )
         dest_txt = pred_dir / f"{dataset}.txt"
         dest_jsonl = pred_dir / f"{dataset}.jsonl"
@@ -389,6 +387,8 @@ def import_predictions(args: argparse.Namespace) -> dict[str, Any]:
             "source_jsonl_sha256": _sha256(source_jsonl) if source_jsonl and source_jsonl.is_file() else None,
             "dest_jsonl_sha256": _sha256(dest_jsonl),
         }
+        if language and (task.upper() == "S2TT" or target_language):
+            imported_entry["source_language"] = language
         if target_language:
             imported_entry["target_language"] = target_language
         imported.append(imported_entry)

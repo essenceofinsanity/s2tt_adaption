@@ -33,6 +33,7 @@ from sure_eval.evaluation.rps import EvaluationRecord, RPSManager
 from sure_eval.evaluation.sure_evaluator import SUREEvaluator
 from sure_eval.reports import SOTAManager
 
+from dataset_languages import resolve_dataset_languages, resolve_evaluation_language
 from protocol_writer import write_protocol_yaml as _write_protocol_yaml
 from resolve_evaluation_engine import resolve_engine_root
 from evaluation_runtime import (
@@ -861,13 +862,12 @@ def evaluate_prediction_file_external(
 
     dataset_task = str(all_samples[0].get("task", "ASR")).upper()
     task = str(task_override or dataset_task).upper()
-    language = str(all_samples[0].get("language", "auto"))
-    if task == "S2TT":
-        language = str(
-            all_samples[0].get("target_language")
-            or all_samples[0].get("translation_language")
-            or language
-        )
+    language = resolve_evaluation_language(
+        all_samples[0],
+        task=task,
+        default="auto",
+        context=canonical_name,
+    )
     requested_metric = metric_override or _metric_from_sota(
         sota_manager, canonical_name, fallback_names=_source_fallback_names(jsonl_path)
     )
@@ -1371,8 +1371,13 @@ def evaluate_prediction_file(
         dataset_name=canonical_name,
     )
 
-    task = all_samples[0].get("task", "ASR")
-    language = all_samples[0].get("language", "auto")
+    task = str(all_samples[0].get("task", "ASR")).upper()
+    language = resolve_evaluation_language(
+        all_samples[0],
+        task=task,
+        default="auto",
+        context=canonical_name,
+    )
     metric = metric_override or _legacy_metric(sota_manager, canonical_name, task, language)
 
     ref_file = _write_eval_file([f"{sample.get('key', '')}\t{_sample_reference_text(sample)}" for sample in samples])
@@ -1805,7 +1810,7 @@ def _evaluation_payload_v2(
     )
 
 
-def _peek_dataset_task_language(dataset_manager: DatasetManager, dataset_name: str) -> tuple[str, str]:
+def _peek_dataset_first_sample(dataset_manager: DatasetManager, dataset_name: str) -> dict[str, Any]:
     jsonl_path = dataset_manager.get_jsonl_path(dataset_name)
     if not jsonl_path.exists():
         jsonl_path = dataset_manager.download_and_convert(dataset_name)
@@ -1814,8 +1819,15 @@ def _peek_dataset_task_language(dataset_manager: DatasetManager, dataset_name: s
             if not line.strip():
                 continue
             row = json.loads(line)
-            return str(row.get("task", "")).upper(), str(row.get("language", "auto")).lower()
+            if isinstance(row, dict):
+                return row
     raise ValueError(f"Dataset has no samples: {dataset_name}")
+
+
+def _peek_dataset_task_language(dataset_manager: DatasetManager, dataset_name: str) -> tuple[str, str]:
+    row = _peek_dataset_first_sample(dataset_manager, dataset_name)
+    source_language, _ = resolve_dataset_languages(row, fallback_source="auto", context=dataset_name)
+    return str(row.get("task", "")).upper(), source_language
 
 
 def _peek_dataset_task(dataset_manager: DatasetManager, dataset_name: str) -> str:
@@ -2642,6 +2654,14 @@ def main() -> int:
         canonical_name = dataset_manager.normalize_dataset_name(requested_dataset)
         dataset_task, dataset_language = _peek_dataset_task_language(dataset_manager, canonical_name)
         effective_task = _effective_audio_task(dataset_task, task_hint)
+        evaluation_language = dataset_language
+        if effective_task == "S2TT":
+            first_sample = _peek_dataset_first_sample(dataset_manager, canonical_name)
+            evaluation_language = resolve_evaluation_language(
+                first_sample,
+                task=effective_task,
+                context=canonical_name,
+            )
         prediction_path = explicit_preds.get(canonical_name)
         if prediction_path is None:
             if pred_dir is None:
@@ -2664,7 +2684,7 @@ def main() -> int:
                     metric=None if pipeline_id_override else metric_override,
                     pipeline_id=pipeline_id_override,
                     task=effective_task,
-                    language=dataset_language,
+                    language=evaluation_language,
                     timeout=args.evaluation_timeout,
                     failures=request_failures,
                 )
@@ -2674,7 +2694,7 @@ def main() -> int:
                 (metric_override, None)
                 for metric_override, pipeline_id_override in dataset_requests
                 if pipeline_id_override is None
-                if _legacy_metric_applies_to_task_language(metric_override, effective_task, dataset_language)
+                if _legacy_metric_applies_to_task_language(metric_override, effective_task, evaluation_language)
             ]
         if not applicable_requests:
             requested = ", ".join(pipeline_overrides or [metric for metric in metric_overrides if metric]) or "default"
@@ -2685,7 +2705,7 @@ def main() -> int:
                     dataset=canonical_name,
                     task=effective_task,
                     dataset_task=dataset_task,
-                    language=dataset_language,
+                    language=evaluation_language,
                     requested=requested,
                     failures=request_failures,
                 )
@@ -2708,7 +2728,7 @@ def main() -> int:
                     pipeline = _describe_external_pipeline(
                         engine_root=engine_root,
                         task=effective_task,
-                        language=dataset_language,
+                        language=evaluation_language,
                         metric=None if pipeline_id_override else metric_override,
                         pipeline_id=pipeline_id_override,
                         timeout=args.evaluation_timeout,

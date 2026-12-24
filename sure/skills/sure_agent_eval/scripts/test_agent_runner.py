@@ -482,6 +482,17 @@ class RunAgentTests(unittest.TestCase):
         self.assertEqual(result["job_status"], "succeeded")
         self.assertEqual(result["datasets"][0]["generated"], 1)
 
+    def test_s2tt_stage_accepts_translation_only_response(self) -> None:
+        self.spec["stages"] = [dict(self.spec["stages"][0], id="translate", task="S2TT")]
+        result = agent_runner.run_agent(
+            self.spec,
+            self.run_dir,
+            mcp_caller_factory=lambda stage: lambda arguments: {"translation": "hello world"},
+        )
+        self.assertEqual(result["job_status"], "succeeded", result.get("error"))
+        predictions = self.product_dir / "predictions" / "mini_s2tt__unversioned.txt"
+        self.assertEqual(predictions.read_text(encoding="utf-8"), "utt0\thello world\nutt1\thello world\n")
+
     def test_stage_failure_is_a_terminal_failed_record(self) -> None:
         def failing_api(api: dict, prompt: str) -> str:
             raise RuntimeError("boom")
@@ -726,6 +737,20 @@ class ExtractTextTests(unittest.TestCase):
     def test_dict_fields(self) -> None:
         self.assertEqual(agent_runner.extract_text({"transcription": "abc"}), "abc")
         self.assertEqual(agent_runner.extract_text({"text": "abc"}), "abc")
+
+    def test_s2tt_uses_translation_over_source_text(self) -> None:
+        self.assertEqual(
+            agent_runner.extract_text(
+                {"translation": "hello", "transcription": "bonjour", "text": "bonjour"}, task="S2TT"
+            ),
+            "hello",
+        )
+        self.assertEqual(
+            agent_runner.extract_text({"translation": "", "text": "bonjour"}, task="S2TT"), ""
+        )
+        for non_text in (None, 123, ["hello"]):
+            with self.subTest(result=non_text):
+                self.assertEqual(agent_runner.extract_text(non_text, task="S2TT"), "")
 
     def test_unknown_payload(self) -> None:
         self.assertEqual(agent_runner.extract_text({"other": 1}), "")

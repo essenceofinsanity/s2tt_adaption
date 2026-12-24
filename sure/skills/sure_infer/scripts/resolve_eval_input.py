@@ -37,6 +37,7 @@ from sure_eval.datasets.source_resolver import (
     split_source_entry,
 )
 
+from dataset_languages import resolve_dataset_languages, resolve_evaluation_language
 from evaluation_capabilities import default_metrics_for_task_language, supported_metrics_for_task_language
 from harness_runtime import HarnessRuntimeBindingError, load_harness_runtime
 from resolve_evaluation_engine import resolve_engine_root
@@ -594,11 +595,22 @@ def _plan_workers(
         # not on disk yet is materialized here, because its task is only known
         # once the source itself has been read.
         path = row.get("jsonl_path")
-        count = _count_jsonl_rows(Path(str(path))) if path else None
-        if count is None:
+        jsonl_file = Path(str(path)) if path else None
+        requested_name = str(row.get("requested_name") or row["name"])
+        count = _count_jsonl_rows(jsonl_file) if jsonl_file else None
+        needs_materialize = count is None
+        if (
+            not needs_materialize
+            and jsonl_file is not None
+            and isinstance(manager, DatasetManager)
+            and is_source_entry(requested_name)
+        ):
+            if not manager.is_source_entry_projection_current(jsonl_file, requested_name, row["task"]):
+                needs_materialize = True
+        if needs_materialize:
             try:
                 materialized = manager.download_and_convert(
-                    row.get("requested_name") or row["name"], task=row["task"]
+                    requested_name, task=row["task"]
                 )
                 count = _count_jsonl_rows(materialized)
             except (OSError, ValueError) as exc:
@@ -727,14 +739,12 @@ def _dataset_details(
         source_name = info.get("source_dataset_name") or sample_meta.get("source_dataset_name")
         version_id = info.get("version_id") or sample_meta.get("version_id")
         dataset_task = _normalize_task(info.get("task") or first_sample.get("task") or "")
-        language = str(info.get("language") or first_sample.get("language") or "").lower()
-        target_language = str(
-            info.get("target_language")
-            or info.get("translation_language")
-            or first_sample.get("target_language")
-            or first_sample.get("translation_language")
-            or ""
-        ).lower()
+        try:
+            language, target_language = resolve_dataset_languages(
+                info, fallback=first_sample, context=dataset_name
+            )
+        except ValueError as exc:
+            raise EvalInputError(str(exc)) from exc
         source_supported_tasks: tuple[str, ...] = ()
         # A source path is the identity of the source pool, not of whichever
         # per-task projection happens to be cached. Re-resolve it every time so
@@ -752,8 +762,11 @@ def _dataset_details(
             version_id = ref.version_id
             dataset_task = _source_projection_task(model_task, requested_metrics, ref)
             source_meta = read_source_metadata(ref)
-            language = (source_meta.get("language") or read_source_language(ref) or "auto").lower()
-            target_language = (source_meta.get("translation_language") or "").lower()
+            language, target_language = resolve_dataset_languages(
+                source_meta,
+                fallback_source=read_source_language(ref) or "auto",
+                context=dataset_name,
+            )
             source_supported_tasks = ref.supported_tasks
             jsonl_path = manager.jsonl_dir / (
                 manager.source_projection_name(ref.dataset_id, dataset_task) + ".jsonl"
@@ -764,8 +777,20 @@ def _dataset_details(
             task = "UNKNOWN"
         if not source_entry and not info and not jsonl_path.exists():
             raise _unresolved_dataset_error(requested_name, jsonl_path)
-        metric_language = target_language if task == "S2TT" and target_language else language
-        metrics = requested_metrics or _default_metrics(task, metric_language, engine_root)
+        if requested_metrics:
+            metrics = requested_metrics
+        elif task == "S2TT" and engine_root is None and not target_language:
+            metrics = _default_metrics(task, language, engine_root)
+        else:
+            try:
+                metric_language = resolve_evaluation_language(
+                    {"task": task, "source_language": language, "target_language": target_language},
+                    task=task,
+                    context=dataset_name,
+                )
+            except ValueError as exc:
+                raise EvalInputError(str(exc)) from exc
+            metrics = _default_metrics(task, metric_language, engine_root)
         detail = {
             "name": dataset_name,
             "requested_name": requested_name,
@@ -782,8 +807,9 @@ def _dataset_details(
             ),
             "display_name": dataset_name if source_entry else info.get("display_name") or dataset_name,
         }
-        if target_language:
+        if language and (task == "S2TT" or target_language):
             detail["source_language"] = language
+        if target_language:
             detail["target_language"] = target_language
         if source_root:
             detail["source_root"] = str(source_root)
@@ -810,17 +836,28 @@ def _dataset_details(
             first_sample = _first_jsonl_sample(jsonl_path)
             dataset_task = _normalize_task(info.get("task") or first_sample.get("task") or "")
             task = _effective_dataset_task(dataset_task, model_task, requested_metrics)
-            language = str(info.get("language") or first_sample.get("language") or "").lower()
-            target_language = str(
-                info.get("target_language")
-                or info.get("translation_language")
-                or first_sample.get("target_language")
-                or first_sample.get("translation_language")
-                or ""
-            ).lower()
+            try:
+                language, target_language = resolve_dataset_languages(
+                    info, fallback=first_sample, context=dataset_name
+                )
+            except ValueError as exc:
+                raise EvalInputError(str(exc)) from exc
             if not info and not jsonl_path.exists():
                 raise _unresolved_dataset_error(dataset_name, jsonl_path)
-            metric_language = target_language if task == "S2TT" and target_language else language
+            if requested_metrics:
+                metrics = requested_metrics
+            elif task == "S2TT" and engine_root is None and not target_language:
+                metrics = _default_metrics(task, language, engine_root)
+            else:
+                try:
+                    metric_language = resolve_evaluation_language(
+                        {"task": task, "source_language": language, "target_language": target_language},
+                        task=task,
+                        context=dataset_name,
+                    )
+                except ValueError as exc:
+                    raise EvalInputError(str(exc)) from exc
+                metrics = _default_metrics(task, metric_language, engine_root)
             detail = {
                 "name": dataset_name,
                 "requested_name": dataset_name,
@@ -828,11 +865,15 @@ def _dataset_details(
                 "jsonl_exists": jsonl_path.exists(),
                 "task": task,
                 "language": language,
-                "default_metrics": requested_metrics or _default_metrics(task, metric_language, engine_root),
+                "default_metrics": metrics,
                 "source": info.get("source"),
                 "num_samples": info.get("num_samples") or _count_jsonl_rows(jsonl_path),
                 "display_name": info.get("display_name") or dataset_name,
             }
+            if language and (task == "S2TT" or target_language):
+                detail["source_language"] = language
+            if target_language:
+                detail["target_language"] = target_language
             sample_meta = first_sample.get("metadata") if isinstance(first_sample.get("metadata"), dict) else {}
             if sample_meta.get("source_dataset_root"):
                 detail["source_root"] = str(sample_meta["source_dataset_root"])

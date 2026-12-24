@@ -50,9 +50,11 @@ from model_identity import canonical_model_name
 from sure_eval.core.config import Config
 from sure_eval.core.logging import configure_logging, get_logger
 from sure_eval.datasets import DatasetManager
+from sure_eval.datasets.source_resolver import is_source_entry
 from sure_eval.models.registry import ModelInfo
 from sure_eval.protocols.resolver import ProtocolResolver
 
+from dataset_languages import resolve_dataset_languages
 from server_protocol import JSONL_SERVER_PROTOCOL, MCP_SERVER_PROTOCOL, resolve_server_protocol
 
 configure_logging(level="INFO")
@@ -467,15 +469,23 @@ def _build_tool_arguments(
 
     if task_name == "S2TT":
         arguments = {argument_name: str(audio_path)}
-        source_lang = str(sample.get("source_language") or sample.get("language") or language or "").strip()
-        target_lang = str(sample.get("target_language") or sample.get("translation_language") or "").strip()
+        source_lang, target_lang = resolve_dataset_languages(
+            sample,
+            fallback_source=language,
+            context=str(sample.get("key") or ""),
+        )
+        if not target_lang or target_lang == "auto":
+            raise ValueError(
+                f"S2TT sample {sample.get('key', '')!r} requires an explicit target_language "
+                f"(source_language={source_lang or 'unknown'!r}); rebuild the dataset projection "
+                "or provide target_language metadata"
+            )
         if source_lang:
             arguments["source_lang"] = source_lang
             arguments["source_language"] = source_lang
             arguments["language"] = source_lang
-        if target_lang:
-            arguments["target_lang"] = target_lang
-            arguments["target_language"] = target_lang
+        arguments["target_lang"] = target_lang
+        arguments["target_language"] = target_lang
         if tool_args:
             arguments.update(tool_args)
         return arguments
@@ -1318,9 +1328,12 @@ def main() -> int:
             f"{args.dataset!r} expands to {expanded}"
         )
     canonical_dataset = dataset_manager.normalize_dataset_name(args.dataset)
-    jsonl_path = dataset_manager.get_jsonl_path(canonical_dataset)
-    if not jsonl_path.exists():
-        jsonl_path = dataset_manager.download_and_convert(canonical_dataset)
+    if is_source_entry(args.dataset):
+        jsonl_path = dataset_manager.download_and_convert(args.dataset)
+    else:
+        jsonl_path = dataset_manager.get_jsonl_path(canonical_dataset)
+        if not jsonl_path.exists():
+            jsonl_path = dataset_manager.download_and_convert(canonical_dataset)
 
     samples = _load_jsonl(jsonl_path)
     if args.max_samples > 0:
@@ -1342,6 +1355,15 @@ def main() -> int:
         model_cfg,
         _split_metrics(os.environ.get("SURE_EVAL_METRICS") or os.environ.get("METRICS")),
     )
+    if sample_task == "S2TT" and samples:
+        stale_reason = dataset_manager.validate_s2tt_projection_row(
+            samples[0], jsonl_path=jsonl_path
+        )
+        if stale_reason:
+            raise ValueError(
+                f"S2TT dataset projection {jsonl_path} is stale or incomplete ({stale_reason}); "
+                "rebuild the projection via prepare_sure_dataset.py before running inference"
+            )
     empty_allowed = _empty_prediction_allowed(sample_task)
     runtime_inventory_document = _load_runtime_inventory(model_dir)
     server_cfg = model_cfg.get("server", {})

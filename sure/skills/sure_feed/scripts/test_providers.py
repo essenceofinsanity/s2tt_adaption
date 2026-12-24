@@ -121,6 +121,60 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(actual, "s2tt")
         self.assertEqual(match_source, "research_narrowing")
         self.assertTrue(infer_task(candidate, "s2tt")[0])
+        self.assertFalse(infer_task(candidate, "vc")[0])
+
+    def test_audio_to_audio_s2tt_keeps_multitask_conflicts_and_order_invariance(self):
+        combos = (
+            ("s2tt+asr", ("speech-translation", "automatic-speech-recognition"), ("s2tt", "asr"), ("vc",)),
+            ("s2tt+vc", ("speech-translation", "voice-conversion"), ("s2tt", "vc"), ("asr",)),
+            ("s2tt+se", ("speech-translation", "speech-enhancement"), ("s2tt", "se"), ("vc",)),
+        )
+        for label, tag_pair, expected_tasks, rejected_tasks in combos:
+            for tags in (list(tag_pair), list(reversed(tag_pair))):
+                with self.subTest(label=label, tags=tags):
+                    candidate = {
+                        "model_id": "example/multitask-audio",
+                        "pipeline_tag": "audio-to-audio",
+                        "tags": ["audio-to-audio", *tags],
+                    }
+                    with self.assertRaises(ValueError) as ctx:
+                        infer_task(candidate, "auto")
+                    message = str(ctx.exception)
+                    for task in expected_tasks:
+                        self.assertIn(task, message)
+                        matched, actual, *_ = infer_task(candidate, task)
+                        self.assertTrue(matched)
+                        self.assertEqual(actual, task)
+                    for task in rejected_tasks:
+                        self.assertNotIn(f"{task} from", message)
+                        self.assertFalse(infer_task(candidate, task)[0])
+
+        # Plain audio-to-audio without narrowing evidence still defaults to VC.
+        plain_vc = {
+            "model_id": "example/vc-model",
+            "pipeline_tag": "audio-to-audio",
+            "tags": ["audio-to-audio"],
+            "model_card_text": "Zero-shot speaker timbre adaptation.",
+        }
+        self.assertEqual(infer_task(plain_vc, "auto")[1], "vc")
+        self.assertTrue(infer_task(plain_vc, "vc")[0])
+
+    def test_audio_to_audio_structured_tasks_replace_default_vc(self):
+        for task in ("s2tt", "se"):
+            with self.subTest(task=task):
+                candidate = {"model_id": "example/model", "pipeline_tag": "audio-to-audio", "tasks": [task]}
+                self.assertEqual(infer_task(candidate, "auto")[:2], (True, task))
+                self.assertFalse(infer_task(candidate, "vc")[0])
+
+        for tasks in (["s2tt", "vc"], ["vc", "s2tt"], ["s2tt", "se"], ["se", "s2tt"]):
+            with self.subTest(tasks=tasks):
+                candidate = {"model_id": "example/model", "pipeline_tag": "audio-to-audio", "tasks": tasks}
+                with self.assertRaisesRegex(ValueError, "--task"):
+                    infer_task(candidate, "auto")
+                for task in tasks:
+                    self.assertEqual(infer_task(candidate, task)[:2], (True, task))
+                if "vc" not in tasks:
+                    self.assertFalse(infer_task(candidate, "vc")[0])
 
     def test_explicit_translation_requires_evidence(self):
         candidate = {"model_id": "example/model", "pipeline_tag": "automatic-speech-recognition"}

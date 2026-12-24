@@ -338,45 +338,10 @@ def infer_task(candidate: dict[str, Any], requested_task: str) -> tuple[bool, st
     known_tasks = set(TASK_KEYWORDS) | BROAD_PIPELINE_TASKS
     if pipeline_task is None and canonical_task(pipeline_tag) in known_tasks:
         pipeline_task = canonical_task(pipeline_tag)
-    if pipeline_tag == "audio-to-audio" and any(
-        re.sub(r"[\s_]+", "-", str(tag).strip().lower()) in TASK_ALIASES
-        and canonical_task(str(tag)) == "se"
-        for tag in candidate.get("tags") or []
-    ):
-        ev.append(evidence(source, "pipeline_tag", pipeline_tag, "strong", url))
-        ev.append(evidence(source, "tags", "speech-enhancement", "strong", url))
-        ev.append(evidence(source, "task_narrowing.final_task", "se", "strong", url))
-        return target in {"auto", "se"}, "se", 0.95, ev, "research_narrowing"
-    if pipeline_tag == "audio-to-audio":
-        card_haystack = _candidate_haystack(candidate)
-        card_text = "\n".join(
-            card_haystack[name] for name in ("model_id", "description", "model_card") if card_haystack.get(name)
-        )
-        has_s2tt_tag = any(
-            (
-                re.sub(r"[\s_]+", "-", str(tag).strip().lower()) in TASK_ALIASES
-                and canonical_task(str(tag)) == "s2tt"
-            )
-            or any(_keyword_matches(str(tag), kw) for kw in TASK_KEYWORDS["s2tt"])
-            for tag in candidate.get("tags") or []
-        )
-        has_s2tt_card = any(_keyword_matches(card_text, kw) for kw in TASK_KEYWORDS["s2tt"])
-        has_vc_card = any(_keyword_matches(card_text, kw) for kw in TASK_KEYWORDS["vc"])
-        if has_s2tt_tag or (has_s2tt_card and not has_vc_card):
-            ev.append(evidence(source, "pipeline_tag", pipeline_tag, "strong", url))
-            ev.append(
-                evidence(
-                    source,
-                    "tags" if has_s2tt_tag else "model_card",
-                    "speech-translation",
-                    "strong" if has_s2tt_tag else "medium",
-                    url,
-                )
-            )
-            ev.append(evidence(source, "task_narrowing.final_task", "s2tt", "strong", url))
-            return target in {"auto", "s2tt"}, "s2tt", 0.95 if has_s2tt_tag else 0.9, ev, "research_narrowing"
     declared: dict[str, tuple[str, str, float, str]] = {}
-    if pipeline_task:
+    narrowing_evidence: dict[str, list[dict[str, Any]]] = {}
+    pipeline_default_vc = pipeline_tag == "audio-to-audio"
+    if pipeline_task and not pipeline_default_vc:
         declared[pipeline_task] = ("pipeline_tag", pipeline_tag, 0.95, "strong")
     for field, score, strength in (("tasks", 0.9, "strong"), ("tags", 0.72, "medium")):
         for value in candidate.get(field) or []:
@@ -401,6 +366,59 @@ def infer_task(candidate: dict[str, Any], requested_task: str) -> tuple[bool, st
             for task_name in matches:
                 declared.setdefault(task_name, (field, text, score, strength))
 
+    if pipeline_default_vc:
+        card_haystack = _candidate_haystack(candidate)
+        card_text = "\n".join(
+            card_haystack[name] for name in ("model_id", "description", "model_card") if card_haystack.get(name)
+        )
+        has_se_tag = any(
+            re.sub(r"[\s_]+", "-", str(tag).strip().lower()) in TASK_ALIASES
+            and canonical_task(str(tag)) == "se"
+            for tag in candidate.get("tags") or []
+        )
+        has_s2tt_tag = any(
+            (
+                re.sub(r"[\s_]+", "-", str(tag).strip().lower()) in TASK_ALIASES
+                and canonical_task(str(tag)) == "s2tt"
+            )
+            or any(_keyword_matches(str(tag), kw) for kw in TASK_KEYWORDS["s2tt"])
+            for tag in candidate.get("tags") or []
+        )
+        has_s2tt_card = any(_keyword_matches(card_text, kw) for kw in TASK_KEYWORDS["s2tt"])
+        has_vc_card = any(_keyword_matches(card_text, kw) for kw in TASK_KEYWORDS["vc"])
+        narrowed_audio_to_audio = bool({"se", "s2tt"} & declared.keys())
+        if has_se_tag:
+            narrowed_audio_to_audio = True
+            declared["se"] = ("research_narrowing", "speech-enhancement", 0.95, "strong")
+            narrowing_evidence["se"] = [
+                evidence(source, "pipeline_tag", pipeline_tag, "strong", url),
+                evidence(source, "tags", "speech-enhancement", "strong", url),
+                evidence(source, "task_narrowing.final_task", "se", "strong", url),
+            ]
+        if has_s2tt_tag or has_s2tt_card:
+            narrowed_audio_to_audio = True
+            declared["s2tt"] = (
+                "research_narrowing",
+                "speech-translation",
+                0.95 if has_s2tt_tag else 0.9,
+                "strong" if has_s2tt_tag else "medium",
+            )
+            narrowing_evidence["s2tt"] = [
+                evidence(source, "pipeline_tag", pipeline_tag, "strong", url),
+                evidence(
+                    source,
+                    "tags" if has_s2tt_tag else "model_card",
+                    "speech-translation",
+                    "strong" if has_s2tt_tag else "medium",
+                    url,
+                ),
+                evidence(source, "task_narrowing.final_task", "s2tt", "strong", url),
+            ]
+        if has_vc_card and "vc" not in declared:
+            declared["vc"] = ("model_card", "voice-conversion", 0.85, "medium")
+        if not narrowed_audio_to_audio and "vc" not in declared:
+            declared["vc"] = ("pipeline_tag", pipeline_tag, 0.95, "strong")
+
     if pipeline_task in BROAD_PIPELINE_TASKS and set(declared) <= {
         "speech_understanding", "asr", "sd", "sa_asr"
     }:
@@ -424,6 +442,9 @@ def infer_task(candidate: dict[str, Any], requested_task: str) -> tuple[bool, st
     selected = next(iter(declared)) if target == "auto" and declared else target
     if selected in declared:
         field, value, score, strength = declared[selected]
+        if selected in narrowing_evidence:
+            ev.extend(narrowing_evidence[selected])
+            return True, selected, score, ev, "research_narrowing"
         ev.append(evidence(source, field, value, strength, url))
         return True, selected, score, ev, field
 

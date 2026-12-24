@@ -14,14 +14,18 @@ import csv
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
+import tempfile
 import wave
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from dataset_alias import resolve_dataset_alias
+from dataset_languages import normalize_language_code, resolve_dataset_languages
 from sure_eval.core.config import Config
 from sure_eval.core.logging import get_logger
 from .source_resolver import (
@@ -41,6 +45,7 @@ logger = get_logger(__name__)
 # spelling, so reads normalize it back to the current value.
 SITE_DATASET_POOL_SOURCE = "site_dataset_pool"
 LEGACY_SITE_DATASET_POOL_SOURCE = "aispeech_ds_pool"
+PROJECTION_FORMAT_VERSION = 2
 
 
 def _normalized_source(source: Any) -> Any:
@@ -130,6 +135,8 @@ CSV_DATASETS = {
         "audio_dir": "CoVoST2_S2TT_en2zh_test",
         "task": "S2TT",
         "language": "en",
+        "source_language": "en",
+        "target_language": "zh",
         "path_mappings": {},
     },
     "CoVoST2_S2TT_zh2en_test": {
@@ -137,6 +144,8 @@ CSV_DATASETS = {
         "audio_dir": "CoVoST2_S2TT_zh2en_test",
         "task": "S2TT",
         "language": "zh",
+        "source_language": "zh",
+        "target_language": "en",
         "path_mappings": {},
     },
     "CS_dialogue": {
@@ -246,6 +255,118 @@ class DatasetManager:
                 f"version {cached_version or '(unknown)'}, not requested source {ref.source_root} "
                 f"version {ref.version_id}; use a distinct datasets_root or source name/version"
             )
+
+    def _read_first_jsonl_row(self, path: Path) -> dict[str, Any] | None:
+        if not path.is_file():
+            return None
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    if line.strip():
+                        row = json.loads(line)
+                        return row if isinstance(row, dict) else None
+        except (OSError, json.JSONDecodeError):
+            return None
+        return None
+
+    def source_projection_staleness_reason(
+        self, path: Path, ref: DatasetSourceRef, task: str
+    ) -> str | None:
+        """Return a reason if a cached source-root projection must be rebuilt, else None."""
+        row = self._read_first_jsonl_row(path)
+        if row is None:
+            return "cached projection is empty or unreadable"
+        expected_task = str(task or "").strip().upper()
+        actual_task = str(row.get("task") or "").strip().upper()
+        if expected_task and actual_task != expected_task:
+            return f"task mismatch (cached={actual_task or 'missing'}, expected={expected_task})"
+        metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        if metadata.get("projection_format_version") != PROJECTION_FORMAT_VERSION:
+            return (
+                f"outdated projection_format_version "
+                f"(cached={metadata.get('projection_format_version')!r}, "
+                f"expected={PROJECTION_FORMAT_VERSION})"
+            )
+        if expected_task == "S2TT":
+            source_meta = read_source_metadata(ref)
+            expected_source = normalize_language_code(source_meta.get("language") or "auto")
+            expected_target = normalize_language_code(source_meta.get("translation_language"))
+            try:
+                cached_source, cached_target = resolve_dataset_languages(row, context=str(path))
+            except ValueError as exc:
+                return str(exc)
+            if not row.get("source_language") or cached_source != expected_source:
+                return (
+                    f"stale S2TT source_language "
+                    f"(cached={row.get('source_language')!r}, expected={expected_source!r})"
+                )
+            if cached_target != expected_target or (expected_target and not row.get("target_language")):
+                return (
+                    f"stale S2TT target_language "
+                    f"(cached={row.get('target_language')!r}, expected={expected_target!r})"
+                )
+        return None
+
+    def is_source_projection_current(
+        self, path: Path, ref: DatasetSourceRef, task: str
+    ) -> bool:
+        if not path.is_file():
+            return False
+        self.assert_source_projection(path, ref)
+        return self.source_projection_staleness_reason(path, ref, task) is None
+
+    def is_source_entry_projection_current(
+        self, path: Path, source_entry: str, task: str
+    ) -> bool:
+        if not path.is_file():
+            return False
+        ref = resolve_site_source_entry(
+            source_entry, dataset_source_key=self.dataset_source_key
+        )
+        return self.is_source_projection_current(path, ref, task)
+
+    def validate_s2tt_projection_row(
+        self, row: dict[str, Any], *, jsonl_path: Path | None = None
+    ) -> str | None:
+        """Return a reason if an S2TT projection row lacks required dual-language fields."""
+        label = str(jsonl_path) if jsonl_path else "S2TT projection"
+        try:
+            source_lang, target_lang = resolve_dataset_languages(row, context=label)
+        except ValueError as exc:
+            return str(exc)
+        if not target_lang or target_lang == "auto":
+            return (
+                f"missing explicit target_language "
+                f"(source_language={source_lang or 'unknown'!r})"
+            )
+        return None
+
+    def _atomic_write_jsonl(
+        self,
+        path: Path,
+        rows: list[dict[str, Any]],
+        *,
+        validator: Callable[[Path], None] | None = None,
+    ) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                for row in rows:
+                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            if validator is not None:
+                validator(tmp_path)
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
     def get_jsonl_path(self, dataset_name: str) -> Path:
         """Get the JSONL file path for a dataset.
@@ -477,6 +598,10 @@ class DatasetManager:
                     "language": language,
                     "dataset": config_name,  # Use config name for mapping
                 }
+                if meta.get("source_language"):
+                    sample["source_language"] = meta["source_language"]
+                if meta.get("target_language"):
+                    sample["target_language"] = meta["target_language"]
                 
                 samples.append(sample)
         
@@ -725,8 +850,8 @@ class DatasetManager:
                     # so triangle metrics (xcomet_xl) can build their src file;
                     # an empty one would be scored as a source, hence the skip above.
                     row["source"] = source_text
+                    row["source_language"] = language
                     if translation_language:
-                        row["source_language"] = language
                         row["target_language"] = translation_language
                 rows.append(row)
         return rows, skipped, source_records
@@ -991,12 +1116,20 @@ class DatasetManager:
         jsonl_path = self.jsonl_dir / f"{projection_name}.jsonl"
         if jsonl_path.exists():
             self.assert_source_projection(jsonl_path, ref)
+            stale_reason = self.source_projection_staleness_reason(jsonl_path, ref, task)
+            if stale_reason is None:
+                logger.info(
+                    "Using existing source-root projection",
+                    dataset=projection_name,
+                    jsonl=str(jsonl_path),
+                )
+                return jsonl_path
             logger.info(
-                "Using existing source-root projection",
+                "Rebuilding stale source-root projection",
                 dataset=projection_name,
                 jsonl=str(jsonl_path),
+                reason=stale_reason,
             )
-            return jsonl_path
 
         sample_jsonl_path = Path(ref.sample_jsonl)
         ds_jsonl_path = Path(ref.ds_jsonl)
@@ -1018,7 +1151,15 @@ class DatasetManager:
             jsonl_path = self.jsonl_dir / f"{projection_name}.jsonl"
             if jsonl_path.exists():
                 self.assert_source_projection(jsonl_path, ref)
-                return jsonl_path
+                stale_reason = self.source_projection_staleness_reason(jsonl_path, ref, task)
+                if stale_reason is None:
+                    return jsonl_path
+                logger.info(
+                    "Rebuilding stale source-root projection",
+                    dataset=projection_name,
+                    jsonl=str(jsonl_path),
+                    reason=stale_reason,
+                )
 
         if task not in native_tasks and task not in {"TTS", "VC"}:
             # Allow any other synth-style readback; unknown non-synth still fails.
@@ -1045,6 +1186,7 @@ class DatasetManager:
             "source_dataset_root": ref.source_root,
             "source_dataset_name": ref.source_dataset_name,
             "version_id": ref.version_id,
+            "projection_format_version": PROJECTION_FORMAT_VERSION,
         }
         # Readback (TTS/VC) reuses ASR-shaped row projection with task stamped.
         row_task = "ASR" if task in {"TTS", "VC"} else task
@@ -1107,18 +1249,24 @@ class DatasetManager:
                     + ", ".join(sorted(trial_gaps)[:5])
                 )
 
-        jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-        with jsonl_path.open("w", encoding="utf-8") as handle:
-            for row in rows:
-                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        def _validate_written_projection(candidate_path: Path) -> None:
+            self.assert_source_projection(candidate_path, ref)
+            reason = self.source_projection_staleness_reason(candidate_path, ref, task)
+            if reason is not None:
+                raise ValueError(
+                    f"rebuilt projection failed validation for {ref.source_root}: {reason}"
+                )
+
+        self._atomic_write_jsonl(jsonl_path, rows, validator=_validate_written_projection)
 
         sure_jsonl = projection_dir / "sure.jsonl"
-        shutil.copy2(jsonl_path, sure_jsonl)
+        self._atomic_write_jsonl(sure_jsonl, rows, validator=_validate_written_projection)
 
         source_payload = {
             "source": SITE_DATASET_POOL_SOURCE,
             "task": task,
             "projector": projection_id,
+            "projection_format_version": PROJECTION_FORMAT_VERSION,
             "source_dataset_name": ref.source_dataset_name,
             "version_id": ref.version_id,
             "dataset_root": ref.source_root,
@@ -1127,9 +1275,10 @@ class DatasetManager:
             "sample_jsonl": ref.sample_jsonl,
             "created_at": _utc_now(),
         }
-        if task == "S2TT" and translation_language:
+        if task == "S2TT":
             source_payload["source_language"] = language
-            source_payload["target_language"] = translation_language
+            if translation_language:
+                source_payload["target_language"] = translation_language
         self._copy_source_files(
             package_dir=package_dir,
             ds_jsonl_path=ds_jsonl_path,
@@ -1318,6 +1467,7 @@ class DatasetManager:
         conversion_report = {
             "source": SITE_DATASET_POOL_SOURCE,
             "dataset": projection_name,
+            "projection_format_version": PROJECTION_FORMAT_VERSION,
             "source_dataset_name": ref.source_dataset_name,
             "source_dataset_root": ref.source_root,
             "version_id": ref.version_id,
@@ -1622,7 +1772,7 @@ class DatasetManager:
         if csv_name in CSV_DATASETS:
             meta = CSV_DATASETS[csv_name]
             dataset_def = self.config.get_dataset(canonical_name)
-            return {
+            info = {
                 "name": canonical_name,
                 "display_name": dataset_def.name if dataset_def else canonical_name,
                 "csv_name": csv_name,
@@ -1632,6 +1782,11 @@ class DatasetManager:
                 "source": "sure_benchmark",
                 "is_available": self.is_available(canonical_name),
             }
+            if meta.get("source_language"):
+                info["source_language"] = meta["source_language"]
+            if meta.get("target_language"):
+                info["target_language"] = meta["target_language"]
+            return info
 
         existing_jsonl = self._existing_jsonl_for_dataset(canonical_name)
         if existing_jsonl:
@@ -1655,6 +1810,12 @@ class DatasetManager:
                 "num_samples": self._count_jsonl_rows(existing_jsonl),
                 "is_available": True,
             }
+            if first_sample.get("source_language"):
+                info["source_language"] = first_sample["source_language"]
+            if first_sample.get("target_language"):
+                info["target_language"] = first_sample["target_language"]
+            elif first_sample.get("translation_language"):
+                info["target_language"] = first_sample["translation_language"]
             if sample_meta.get("source_dataset_name"):
                 info["source_dataset_name"] = sample_meta["source_dataset_name"]
             if sample_meta.get("version_id"):

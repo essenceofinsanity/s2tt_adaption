@@ -29,6 +29,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(SURE_INFER_SCRIPTS))
 sys.path.insert(0, str(HARNESS_ROOT))
 
+from dataset_languages import resolve_dataset_languages  # noqa: E402
 import run_eval  # noqa: E402
 
 EVAL_REPORT_SCHEMA = "sure.agent_eval.eval_run_report.v1"
@@ -155,19 +156,20 @@ def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
             shutil.rmtree(scratch_pred)
         shutil.copytree(product_dir / "predictions", scratch_pred)
 
-        imported = [
-            {
-                "dataset": str(item["dataset"]),
+        imported: list[dict[str, Any]] = []
+        for item in spec["datasets"]:
+            dataset_name = str(item["dataset"])
+            src_lang, tgt_lang = resolve_dataset_languages(item, context=dataset_name)
+            entry: dict[str, Any] = {
+                "dataset": dataset_name,
                 "task": str(item["task"]),
-                "language": str(item["language"]),
-                **(
-                    {"target_language": str(item["translation_language"])}
-                    if item.get("translation_language")
-                    else {}
-                ),
+                "language": src_lang,
             }
-            for item in spec["datasets"]
-        ]
+            if src_lang:
+                entry["source_language"] = src_lang
+            if tgt_lang:
+                entry["target_language"] = tgt_lang
+            imported.append(entry)
         engine_root = run_eval.EVALUATION_ENGINE_ROOT
         pipeline_ids, _ = run_eval._pipeline_ids_for_metrics(
             list(spec["metrics"]), engine_root=engine_root, imported=imported

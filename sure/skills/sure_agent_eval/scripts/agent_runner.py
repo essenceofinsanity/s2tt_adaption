@@ -44,7 +44,9 @@ sys.path.insert(0, str(SCRIPT_DIR.parents[2] / "runtime" / "harness"))
 sys.path.insert(0, str(HARNESS_ROOT))
 
 from agent_spec import render_prompt  # noqa: E402
+from dataset_languages import resolve_dataset_languages  # noqa: E402
 from model_child_env import model_child_env  # noqa: E402
+from sure.runtime.prediction_payload import normalize_prediction_payload  # noqa: E402
 from sure.site.loader import load_site_policy  # noqa: E402
 from sure_eval.core.config import Config  # noqa: E402
 from sure_eval.datasets.dataset_manager import DatasetManager  # noqa: E402
@@ -243,8 +245,12 @@ class McpToolClient:
         self._close_log()
 
 
-def extract_text(result: Any) -> str:
+def extract_text(result: Any, *, task: str = "") -> str:
     """Pull the stage's text answer out of a model.predict result payload."""
+    if task.strip().upper() == "S2TT":
+        if not isinstance(result, (str, dict)):
+            return ""
+        return normalize_prediction_payload(result, task="S2TT")[0].strip()
     if isinstance(result, str):
         return result.strip()
     if isinstance(result, dict):
@@ -486,13 +492,19 @@ def run_agent(
                                         arguments["output_path"] = str(output_path)
                                     else:
                                         allowed_args = _stage_allowed_tool_args(stage)
-                                        src_lang = str(dataset.get("language") or "").strip()
-                                        tgt_lang = str(dataset.get("translation_language") or "").strip()
-                                        if src_lang and src_lang.lower() != "auto":
+                                        src_lang, tgt_lang = resolve_dataset_languages(
+                                            dataset, fallback=row, context=dataset_id
+                                        )
+                                        if src_lang and src_lang != "auto":
                                             for key_name in ("language", "source_lang", "source_language"):
                                                 if key_name in allowed_args:
                                                     arguments[key_name] = src_lang
-                                        if str(stage.get("task") or "").upper() == "S2TT" and tgt_lang:
+                                        if str(stage.get("task") or "").upper() == "S2TT":
+                                            if not tgt_lang or tgt_lang == "auto":
+                                                raise RuntimeError(
+                                                    f"S2TT dataset {dataset_id!r} requires an explicit target_language "
+                                                    f"(source_language={src_lang or 'unknown'!r})"
+                                                )
                                             for key_name in ("target_lang", "target_language"):
                                                 if key_name in allowed_args:
                                                     arguments[key_name] = tgt_lang
@@ -535,7 +547,7 @@ def run_agent(
                                             f"{key}\t{value}\t{_sha256(Path(value))}\n"
                                         )
                                     else:
-                                        value = extract_text(answer)
+                                        value = extract_text(answer, task=str(stage.get("task") or ""))
                                         if not value:
                                             raise RuntimeError(f"stage {stage['id']!r} returned an empty answer")
                                         kind = "text"
@@ -545,11 +557,14 @@ def run_agent(
                                             f"stage {stage['id']!r}: an API-model stage takes text input, "
                                             "but the chain carries audio"
                                         )
+                                    src_lang, tgt_lang = resolve_dataset_languages(
+                                        dataset, fallback=row, context=dataset_id
+                                    )
                                     prompt = render_prompt(
                                         str(stage.get("prompt_template") or ""),
                                         text=value,
-                                        target_language=str(dataset.get("translation_language") or ""),
-                                        source_language=str(dataset.get("language") or ""),
+                                        target_language=tgt_lang,
+                                        source_language=src_lang,
                                         dataset=dataset_id,
                                         key=key,
                                     )
